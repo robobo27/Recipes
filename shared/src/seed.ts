@@ -1,0 +1,232 @@
+import type { Recipe } from './types.js';
+
+export function createStarterRecipes(): Recipe[] {
+  const now = new Date().toISOString();
+
+  const brownies: Recipe = {
+    id: 'starter-espresso-brownies',
+    title: 'Classic Espresso Fudge Brownies',
+    description:
+      'Rich, glossy one-bowl-style brownies boosted with a shot of fresh espresso, modeled directly in the Cooking for Engineers summary format.',
+    servings: 16,
+    yieldText: '16 squares (8×8-in pan)',
+    prepTimeMinutes: 15,
+    cookTimeMinutes: 35,
+    totalTimeMinutes: 50,
+    sourceType: 'manual',
+    sourceAuthor: 'Cooking for Engineers (Michael Chu)',
+    imageUrl: null,
+    tags: ['Dessert', 'Baking', 'Chocolate'],
+    ingredients: [
+      {
+        id: 'br-1',
+        name: 'unsalted butter',
+        usQty: 4,
+        usUnit: 'oz',
+        metricQty: 115,
+        metricUnit: 'g',
+      },
+      {
+        id: 'br-2',
+        name: 'sugar',
+        usQty: 1,
+        usUnit: 'cup',
+        metricQty: 200,
+        metricUnit: 'g',
+      },
+      {
+        id: 'br-3',
+        name: 'vanilla extract',
+        usQty: 0.25,
+        usUnit: 'tsp.',
+        metricQty: 2.5,
+        metricUnit: 'mL',
+      },
+      {
+        id: 'br-4',
+        name: 'fresh brewed espresso or very strong coffee',
+        usQty: 1,
+        usUnit: 'shot',
+        usText: '1 shot',
+        metricQty: 60,
+        metricUnit: 'mL',
+        metricText: '4 Tbs; 60 mL',
+      },
+      {
+        id: 'br-5',
+        name: 'eggs',
+        usQty: 2,
+        usUnit: 'large',
+        metricQty: 100,
+        metricUnit: 'g',
+      },
+      {
+        id: 'br-6',
+        name: 'all-purpose flour',
+        usQty: 0.5,
+        usUnit: 'cup',
+        metricQty: 80,
+        metricUnit: 'g',
+      },
+      {
+        id: 'br-7',
+        name: "Hershey's cocoa powder",
+        usQty: 1 / 3,
+        usUnit: 'cup',
+        metricQty: 80,
+        metricUnit: 'g',
+      },
+      {
+        id: 'br-8',
+        name: 'baking soda',
+        usQty: 0.25,
+        usUnit: 'tsp.',
+        metricQty: 1.3,
+        metricUnit: 'g',
+      },
+      {
+        id: 'br-9',
+        name: 'table salt',
+        usQty: 0.25,
+        usUnit: 'tsp.',
+        metricQty: 1.5,
+        metricUnit: 'g',
+      },
+    ],
+    steps: [
+      {
+        id: 'br-s1',
+        number: 1,
+        text: 'Butter and flour an 8x8-in pan, and preheat oven to 350°F (170°C).',
+        temperature: '350°F (170°C)',
+      },
+      {
+        id: 'br-s2',
+        number: 2,
+        text: 'Melt the unsalted butter in a medium heatproof bowl or saucepan.',
+      },
+      {
+        id: 'br-s3',
+        number: 3,
+        text: 'Mix the sugar, vanilla extract, and fresh brewed espresso into the melted butter until smooth.',
+      },
+      {
+        id: 'br-s4',
+        number: 4,
+        text: 'Add the eggs and mix until fully incorporated and glossy.',
+      },
+      {
+        id: 'br-s5',
+        number: 5,
+        text: 'Fold in the all-purpose flour, cocoa powder, baking soda, and table salt just until no dry streaks remain.',
+      },
+      {
+        id: 'br-s6',
+        number: 6,
+        text: 'Spread batter into the prepared pan and bake at 350°F (170°C) for 30 to 40 min until a toothpick comes out with moist crumbs.',
+        durationMinutes: 35,
+        temperature: '350°F (170°C)',
+      },
+    ],
+    diagram: {
+      prepHeaders: [
+        'Butter and flour an 8x8-in pan',
+        'Preheat oven to 350°F (170°C)',
+      ],
+      columnCount: 5,
+      operations: [
+        { id: 'br-op1', col: 0, rowStart: 0, rowSpan: 1, label: 'melt', stepNumber: 2 },
+        { id: 'br-op2', col: 1, rowStart: 0, rowSpan: 4, label: 'mix', stepNumber: 3 },
+        { id: 'br-op3', col: 2, rowStart: 0, rowSpan: 5, label: 'mix', stepNumber: 4 },
+        { id: 'br-op4', col: 3, rowStart: 0, rowSpan: 9, label: 'fold\nin', stepNumber: 5 },
+        {
+          id: 'br-op5',
+          col: 4,
+          rowStart: 0,
+          rowSpan: 9,
+          label: 'bake\n350°F\n(170°C)\n30 to 40\nmin',
+          temperature: '350°F (170°C)',
+          duration: '30 to 40 min',
+          stepNumber: 6,
+        },
+      ],
+    },
+    notes: 'Let cool completely in the pan before slicing into 16 clean squares.',
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const chicken: Recipe = {
+    id: 'starter-garlic-butter-chicken',
+    title: 'Garlic Butter Pan-Seared Chicken',
+    description:
+      'Golden skillet-seared chicken thighs finished in a quick garlic, thyme, and lemon-butter pan sauce.',
+    servings: 4,
+    yieldText: '4 servings',
+    prepTimeMinutes: 10,
+    cookTimeMinutes: 20,
+    totalTimeMinutes: 30,
+    sourceType: 'manual',
+    sourceAuthor: 'House Kitchen',
+    imageUrl: null,
+    tags: ['Dinner', 'Weeknight', 'Chicken'],
+    ingredients: [
+      { id: 'ch-1', name: 'boneless skinless chicken thighs', usQty: 1.5, usUnit: 'lb', metricQty: 680, metricUnit: 'g' },
+      { id: 'ch-2', name: 'kosher salt', usQty: 1, usUnit: 'tsp.', metricQty: 6, metricUnit: 'g' },
+      { id: 'ch-3', name: 'black pepper', usQty: 0.5, usUnit: 'tsp.', metricQty: 1.5, metricUnit: 'g' },
+      { id: 'ch-4', name: 'olive oil', usQty: 1, usUnit: 'Tbs', metricQty: 15, metricUnit: 'mL' },
+      { id: 'ch-5', name: 'unsalted butter', usQty: 3, usUnit: 'Tbs', metricQty: 42, metricUnit: 'g' },
+      { id: 'ch-6', name: 'garlic cloves, minced', usQty: 4, usUnit: 'cloves', metricQty: 12, metricUnit: 'g' },
+      { id: 'ch-7', name: 'chicken broth', usQty: 0.5, usUnit: 'cup', metricQty: 120, metricUnit: 'mL' },
+      { id: 'ch-8', name: 'fresh lemon juice', usQty: 1, usUnit: 'Tbs', metricQty: 15, metricUnit: 'mL' },
+      { id: 'ch-9', name: 'fresh thyme leaves', usQty: 1, usUnit: 'tsp.', metricQty: 1, metricUnit: 'g' },
+    ],
+    steps: [
+      {
+        id: 'ch-s1',
+        number: 1,
+        text: 'Pat chicken dry and season evenly on both sides with kosher salt and black pepper.',
+      },
+      {
+        id: 'ch-s2',
+        number: 2,
+        text: 'Heat olive oil in a 12-inch skillet over medium-high heat and sear chicken 5 to 6 min per side until golden and 165°F internal; transfer to a plate.',
+        durationMinutes: 12,
+      },
+      {
+        id: 'ch-s3',
+        number: 3,
+        text: 'In the same skillet over medium-low heat, melt butter and sauté minced garlic for 1 min until fragrant.',
+        durationMinutes: 1,
+      },
+      {
+        id: 'ch-s4',
+        number: 4,
+        text: 'Pour in chicken broth, lemon juice, and fresh thyme leaves; simmer 3 to 4 min until slightly reduced.',
+        durationMinutes: 3,
+      },
+      {
+        id: 'ch-s5',
+        number: 5,
+        text: 'Return chicken to the skillet and baste with the garlic butter pan sauce for 1 to 2 min.',
+        durationMinutes: 2,
+      },
+    ],
+    diagram: {
+      prepHeaders: ['Heat 12-inch skillet over medium-high heat'],
+      columnCount: 4,
+      operations: [
+        { id: 'ch-op1', col: 0, rowStart: 0, rowSpan: 3, label: 'season', stepNumber: 1 },
+        { id: 'ch-op2', col: 1, rowStart: 0, rowSpan: 4, label: 'sear\n5–6 min\nper side', duration: '12 min', stepNumber: 2 },
+        { id: 'ch-op3', col: 1, rowStart: 4, rowSpan: 2, label: 'sauté\n1 min', duration: '1 min', stepNumber: 3 },
+        { id: 'ch-op4', col: 2, rowStart: 4, rowSpan: 5, label: 'simmer\n3–4 min', duration: '3 min', stepNumber: 4 },
+        { id: 'ch-op5', col: 3, rowStart: 0, rowSpan: 9, label: 'baste &\nserve\n2 min', duration: '2 min', stepNumber: 5 },
+      ],
+    },
+    notes: 'Serve with roasted potatoes, rice, or crusty bread to soak up the pan sauce.',
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  return [brownies, chicken];
+}

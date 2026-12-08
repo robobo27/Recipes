@@ -1,0 +1,21 @@
+{
+  "name": "recipes",
+  "version": "1.0.0",
+  "license": "MIT",
+  "private": true,
+  "workspaces": [
+    "shared",
+    "server",
+    "client"
+  ],
+  "scripts": {
+    "dev": "npm --workspace=server run dev & npm --workspace=client run dev",
+    "start": "npm --workspace=server run start",
+    "build": "npm --workspace=shared run build && npm --workspace=server run build && npm --workspace=client run build",
+    "test": "npm --workspace=shared run build && npm --workspace=shared test && npm --workspace=server test",
+    "typecheck": "npm --workspace=shared run build && npm --workspace=server run typecheck && npm --workspace=client run typecheck",
+    "docker:up": "docker compose up -d --build",
+    "docker:down": "docker compose down",
+    "docker:logs": "docker compose logs -f"
+  }
+}

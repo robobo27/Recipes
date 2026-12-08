@@ -1,0 +1,15 @@
+node_modules
+dist
+dist-test
+*.tsbuildinfo
+data
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.local
+.env.*
+!.env.example
+*.log
+*.map
+.DS_Store

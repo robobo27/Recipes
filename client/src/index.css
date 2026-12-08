@@ -1,0 +1,80 @@
+@import "tailwindcss";
+
+/* Cooking-for-Engineers Recipe Summary Table exact styling */
+.cfe-halo {
+  background-color: #fefce8;
+  border-radius: 14px;
+  padding: 14px;
+  border: 1px solid #fef08a;
+}
+
+.cfe-table {
+  width: 100%;
+  border-collapse: collapse;
+  background-color: #ffffff;
+  font-family: "Trebuchet MS", "Segoe UI", system-ui, -apple-system, sans-serif;
+  font-size: 14px;
+  line-height: 1.35;
+  color: #111827;
+  border: 2px solid #1f9d45;
+}
+
+.cfe-table th,
+.cfe-table td {
+  border: 1.5px solid #1f9d45;
+  background-color: #ffffff;
+  font-weight: 400;
+  padding: 6px 10px;
+}
+
+.cfe-table th.cfe-prep {
+  text-align: center;
+  vertical-align: middle;
+}
+
+.cfe-table td.cfe-ing {
+  text-align: left;
+  width: 46%;
+  min-width: 210px;
+  transition: background-color 0.12s ease;
+}
+
+.cfe-table td.cfe-op {
+  text-align: center;
+  vertical-align: middle;
+  min-width: 58px;
+  transition: background-color 0.12s ease;
+}
+
+.cfe-table td.cfe-spacer {
+  background-color: #ffffff;
+}
+
+.cfe-table td.cfe-ing.is-highlighted,
+.cfe-table td.cfe-op.is-highlighted {
+  background-color: #ecfdf5;
+}
+
+.cfe-table td.cfe-ing.is-checked {
+  color: #9ca3af;
+  text-decoration: line-through;
+}
+
+@media print {
+  body {
+    background: #ffffff !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+  .print-full {
+    max-width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+  .cfe-halo {
+    border: none !important;
+    padding: 6px !important;
+    break-inside: avoid;
+  }
+}

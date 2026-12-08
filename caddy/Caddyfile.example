@@ -1,0 +1,29 @@
+# Optional Caddy Reverse Proxy Examples for Recipes
+#
+# Caddy is NOT required to run Recipes (you can access http://localhost:3090 directly).
+# Use one of the blocks below if you want automatic HTTPS on a custom domain,
+# a friendly local LAN hostname, or a subpath on an existing home server.
+
+# --- Option A: Dedicated Domain with Automatic HTTPS ---
+# If exposing Recipes beyond a private LAN, enable APP_PASSWORD in .env or add Caddy basic_auth:
+# recipes.example.com {
+# 	# basic_auth {
+# 	# 	admin <bcrypt-hash-from-caddy-hash-password>
+# 	# }
+# 	reverse_proxy localhost:3090
+# }
+
+# --- Option B: Local Network Hostname (HTTP only) ---
+# http://recipes.local {
+# 	reverse_proxy localhost:3090
+# }
+
+# --- Option C: Mount Under /recipes on an Existing Caddy Server ---
+# Note: Google OAuth redirect URIs are rooted at /api/auth/google/callback,
+# so Option A or B is recommended if you use Google Account OAuth Sign-In.
+#
+# :80 {
+# 	handle_path /recipes* {
+# 		reverse_proxy localhost:3090
+# 	}
+# }

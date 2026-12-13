@@ -1,3 +1,6 @@
+import http from 'node:http';
+import https from 'node:https';
+import { StringDecoder } from 'node:string_decoder';
 import {
   estimateMetricFromUs,
   estimateUsFromMetric,
@@ -431,6 +434,209 @@ const OLLAMA_JSON_TEMPLATE = `REQUIRED EXACT JSON STRUCTURE (use these exact cam
   }
 }`;
 
+export interface OllamaChatState {
+  content: string;
+  thinking: string;
+  response: string;
+  done_reason?: string;
+  prompt_eval_count?: number;
+  eval_count?: number;
+  error?: string;
+}
+
+export function selectOllamaNumCtx(promptChars: number, hasImages: boolean): number {
+  const envVal = Number(process.env.OLLAMA_NUM_CTX);
+  if (Number.isFinite(envVal) && envVal >= 2048) {
+    return Math.round(envVal);
+  }
+  const estimatedTokens = Math.ceil(promptChars / 3.5) + (hasImages ? 1500 : 0) + 4096;
+  if (estimatedTokens <= 8192) return 8192;
+  if (estimatedTokens <= 12288) return 12288;
+  return 16384;
+}
+
+export function accumulateOllamaNdjsonLine(state: OllamaChatState, rawLine: string): boolean {
+  const line = rawLine.trim();
+  if (!line) return false;
+  let obj: {
+    message?: { content?: string; thinking?: string };
+    response?: string;
+    done_reason?: string;
+    prompt_eval_count?: number;
+    eval_count?: number;
+    error?: string;
+  };
+  try {
+    obj = JSON.parse(line) as typeof obj;
+  } catch {
+    return false;
+  }
+
+  let producedToken = false;
+  if (typeof obj.message?.content === 'string' && obj.message.content.length > 0) {
+    state.content += obj.message.content;
+    producedToken = true;
+  }
+  if (typeof obj.message?.thinking === 'string' && obj.message.thinking.length > 0) {
+    state.thinking += obj.message.thinking;
+    producedToken = true;
+  }
+  if (typeof obj.response === 'string' && obj.response.length > 0) {
+    state.response += obj.response;
+    producedToken = true;
+  }
+  if (typeof obj.done_reason === 'string') state.done_reason = obj.done_reason;
+  if (typeof obj.prompt_eval_count === 'number') state.prompt_eval_count = obj.prompt_eval_count;
+  if (typeof obj.eval_count === 'number') state.eval_count = obj.eval_count;
+  if (typeof obj.error === 'string' && obj.error) state.error = obj.error;
+  return producedToken;
+}
+
+function parsePositiveMs(raw: string | undefined, fallback: number): number {
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 1000 ? Math.round(n) : fallback;
+}
+
+async function postOllamaChatStream(
+  urlStr: string,
+  headers: Record<string, string>,
+  bodyObj: Record<string, unknown>,
+  onFirstToken?: () => void
+): Promise<{ status: number; ok: boolean; state: OllamaChatState; rawBody: string }> {
+  const parsedUrl = new URL(urlStr);
+  const client = parsedUrl.protocol === 'https:' ? https : http;
+  const payload = JSON.stringify(bodyObj);
+
+  const overallTimeoutMs = parsePositiveMs(process.env.OLLAMA_TIMEOUT_MS, 600_000);
+  const idleTimeoutMs = parsePositiveMs(process.env.OLLAMA_IDLE_TIMEOUT_MS, 180_000);
+  const firstTokenTimeoutMs = Math.min(overallTimeoutMs, Math.max(360_000, idleTimeoutMs));
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let firstTokenFired = false;
+    let overallTimer: NodeJS.Timeout | undefined;
+    let firstTokenTimer: NodeJS.Timeout | undefined;
+    let idleTimer: NodeJS.Timeout | undefined;
+
+    const clearTimers = () => {
+      if (overallTimer) clearTimeout(overallTimer);
+      if (firstTokenTimer) clearTimeout(firstTokenTimer);
+      if (idleTimer) clearTimeout(idleTimer);
+    };
+
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimers();
+      reject(err);
+    };
+
+    const req = client.request(
+      parsedUrl,
+      {
+        method: 'POST',
+        headers: {
+          ...headers,
+          'Content-Length': String(Buffer.byteLength(payload, 'utf8')),
+        },
+      },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        const ok = status >= 200 && status < 300;
+        const decoder = new StringDecoder('utf8');
+        let lineBuffer = '';
+        let rawBody = '';
+        const state: OllamaChatState = {
+          content: '',
+          thinking: '',
+          response: '',
+        };
+
+        const resetIdleTimer = () => {
+          if (idleTimer) clearTimeout(idleTimer);
+          idleTimer = setTimeout(() => {
+            const err = new Error(
+              `Ollama stream stalled for ${Math.round(idleTimeoutMs / 1000)}s without receiving data`
+            );
+            req.destroy(err);
+            fail(err);
+          }, idleTimeoutMs);
+        };
+
+        const processLine = (line: string) => {
+          const produced = accumulateOllamaNdjsonLine(state, line);
+          if (produced && !firstTokenFired) {
+            firstTokenFired = true;
+            if (firstTokenTimer) {
+              clearTimeout(firstTokenTimer);
+              firstTokenTimer = undefined;
+            }
+            onFirstToken?.();
+          }
+        };
+
+        res.on('data', (chunk: Buffer) => {
+          resetIdleTimer();
+          const text = decoder.write(chunk);
+          if (!ok || rawBody.length < 4096) {
+            rawBody += text;
+          }
+          lineBuffer += text;
+          let nlIdx = lineBuffer.indexOf('\n');
+          while (nlIdx !== -1) {
+            const line = lineBuffer.slice(0, nlIdx);
+            lineBuffer = lineBuffer.slice(nlIdx + 1);
+            processLine(line);
+            nlIdx = lineBuffer.indexOf('\n');
+          }
+        });
+
+        res.on('end', () => {
+          if (settled) return;
+          const tail = decoder.end();
+          if (tail) {
+            if (!ok || rawBody.length < 4096) rawBody += tail;
+            lineBuffer += tail;
+          }
+          if (lineBuffer.trim()) {
+            processLine(lineBuffer);
+          }
+          settled = true;
+          clearTimers();
+          resolve({ status, ok, state, rawBody });
+        });
+
+        res.on('error', (err) => {
+          fail(err instanceof Error ? err : new Error(String(err)));
+        });
+      }
+    );
+
+    overallTimer = setTimeout(() => {
+      const err = new Error(
+        `Ollama overall timeout after ${Math.round(overallTimeoutMs / 1000)}s`
+      );
+      req.destroy(err);
+      fail(err);
+    }, overallTimeoutMs);
+
+    firstTokenTimer = setTimeout(() => {
+      const err = new Error(
+        `Ollama produced no response within ${Math.round(firstTokenTimeoutMs / 1000)}s`
+      );
+      req.destroy(err);
+      fail(err);
+    }, firstTokenTimeoutMs);
+
+    req.on('error', (err) => {
+      fail(err instanceof Error ? err : new Error(String(err)));
+    });
+
+    req.write(payload);
+    req.end();
+  });
+}
+
 async function callOllama(
   input: AIExtractInput,
   settings: AISettings
@@ -440,6 +646,8 @@ async function callOllama(
   const model = (settings.ollamaModel || 'gemma4:12b').trim();
   const basePrompt = buildRecipePrompt(input.promptContext, Boolean(input.images?.length));
   const prompt = `${basePrompt}\n\n${OLLAMA_JSON_TEMPLATE}`;
+  const numCtx = selectOllamaNumCtx(prompt.length, Boolean(input.images?.length));
+  const numPredict = Math.min(6144, Math.floor(numCtx * 0.5));
 
   const userMsg: Record<string, unknown> = {
     role: 'user',
@@ -456,24 +664,20 @@ async function callOllama(
 
   const postChat = async (
     messages: Array<Record<string, unknown>>,
-    includeThinkFalse: boolean
+    includeThinkFalse: boolean,
+    onFirstToken?: () => void
   ) => {
     const bodyObj: Record<string, unknown> = {
       model,
-      stream: false,
+      stream: true,
       format: 'json',
-      options: { temperature: 0.2, num_ctx: 16384, num_predict: 6144 },
+      options: { temperature: 0.2, num_ctx: numCtx, num_predict: numPredict },
       messages,
     };
     if (includeThinkFalse) {
       bodyObj.think = false;
     }
-    return fetch(`${baseUrl}/api/chat`, {
-      method: 'POST',
-      headers: ollamaHeaders,
-      body: JSON.stringify(bodyObj),
-      signal: AbortSignal.timeout(240000),
-    });
+    return postOllamaChatStream(`${baseUrl}/api/chat`, ollamaHeaders, bodyObj, onFirstToken);
   };
 
   const initialMessages = [
@@ -485,43 +689,42 @@ async function callOllama(
     userMsg,
   ];
 
-  input.onLog?.('INFO', `Calling Ollama (${model}) at ${baseUrl}`);
-  let res: Response;
+  input.onLog?.('INFO', `Calling Ollama (${model}) at ${baseUrl} (num_ctx=${numCtx}, stream=true)`);
+  let res: Awaited<ReturnType<typeof postChat>>;
   let useThinkFalse = true;
+  const logFirstToken = () => {
+    const sec = ((Date.now() - started) / 1000).toFixed(1);
+    input.onLog?.('INFO', `Ollama started streaming response after ${sec}s`);
+  };
+
   try {
-    res = await postChat(initialMessages, true);
-    if (res.status === 400) {
-      const errPreview = await res.clone().text().catch(() => '');
-      if (/think/i.test(errPreview)) {
-        input.onLog?.('WARN', `Model ${model} rejected think=false, retrying without think option`);
-        useThinkFalse = false;
-        res = await postChat(initialMessages, false);
-      }
+    res = await postChat(initialMessages, true, logFirstToken);
+    if (res.status === 400 && /think/i.test(res.rawBody)) {
+      input.onLog?.('WARN', `Model ${model} rejected think=false, retrying without think option`);
+      useThinkFalse = false;
+      res = await postChat(initialMessages, false, logFirstToken);
     }
   } catch (err) {
     throw new Error(formatDetailedError(err, `Ollama connection failed (${baseUrl})`));
   }
 
-  const json = (await res.json()) as {
-    message?: { content?: string; thinking?: string };
-    response?: string;
-    done_reason?: string;
-    prompt_eval_count?: number;
-    eval_count?: number;
-    error?: string;
-  };
   if (!res.ok) {
-    throw new Error(`Ollama error (${res.status}): ${json.error || 'Failed to reach Ollama'}`);
+    throw new Error(
+      `Ollama error (${res.status}): ${res.state.error || res.rawBody.slice(0, 300) || 'Failed to reach Ollama'}`
+    );
+  }
+  if (res.state.error) {
+    throw new Error(`Ollama stream error: ${res.state.error}`);
   }
 
-  let content = json.message?.content || json.response || '';
-  if (!content.trim() && json.message?.thinking) {
+  let content = res.state.content || res.state.response || '';
+  if (!content.trim() && res.state.thinking) {
     input.onLog?.('WARN', `Ollama returned empty content; extracting JSON from message.thinking`);
-    content = json.message.thinking;
+    content = res.state.thinking;
   }
   input.onLog?.(
     'INFO',
-    `Ollama replied (done_reason=${json.done_reason || '?'}, promptTokens=${json.prompt_eval_count ?? '?'}, evalTokens=${json.eval_count ?? '?'}, chars=${content.length})`
+    `Ollama replied (done_reason=${res.state.done_reason || '?'}, promptTokens=${res.state.prompt_eval_count ?? '?'}, evalTokens=${res.state.eval_count ?? '?'}, chars=${content.length})`
   );
 
   let data: Record<string, unknown>;
@@ -529,7 +732,10 @@ async function callOllama(
     data = extractJsonObjectFromText(content);
   } catch (parseErr) {
     const parseMsg = parseErr instanceof Error ? parseErr.message : String(parseErr);
-    input.onLog?.('WARN', `Initial JSON parse/repair failed: ${parseMsg}. Attempting 1-shot text JSON repair via Ollama...`);
+    input.onLog?.(
+      'WARN',
+      `Initial JSON parse/repair failed: ${parseMsg}. Attempting 1-shot text JSON repair via Ollama...`
+    );
     const repairMessages = [
       {
         role: 'system',
@@ -544,17 +750,14 @@ async function callOllama(
     if (!repairRes.ok) {
       throw parseErr;
     }
-    const repairJson = (await repairRes.json()) as {
-      message?: { content?: string; thinking?: string };
-      response?: string;
-    };
     const repairedText =
-      repairJson.message?.content || repairJson.response || repairJson.message?.thinking || '';
+      repairRes.state.content || repairRes.state.response || repairRes.state.thinking || '';
     data = extractJsonObjectFromText(repairedText);
   }
 
-  const inputTokens = typeof json.prompt_eval_count === 'number' ? json.prompt_eval_count : null;
-  const outputTokens = typeof json.eval_count === 'number' ? json.eval_count : null;
+  const inputTokens =
+    typeof res.state.prompt_eval_count === 'number' ? res.state.prompt_eval_count : null;
+  const outputTokens = typeof res.state.eval_count === 'number' ? res.state.eval_count : null;
   const totalTokens =
     inputTokens != null || outputTokens != null ? (inputTokens || 0) + (outputTokens || 0) : null;
 

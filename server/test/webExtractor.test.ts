@@ -15,6 +15,10 @@ import { extractYouTubeVideoId } from '../src/extractors/youtubeExtractor.js';
 test('decodeHtmlEntities decodes named, decimal, and astral hex entities', () => {
   assert.equal(decodeHtmlEntities('A &amp; B &quot;C&quot; &#39;D&#39;'), 'A & B "C" \'D\'');
   assert.equal(decodeHtmlEntities('Hot&#x2b07;&#xfe0f; &#128293; &#x1f525;'), 'Hot⬇️ 🔥 🔥');
+  assert.equal(
+    decodeHtmlEntities('BROWNIES &mdash; Basics With Babish &ndash; &frac12; cup @ 350&deg;F &rsquo;s'),
+    'BROWNIES — Basics With Babish – ½ cup @ 350°F ’s'
+  );
 });
 
 test('extractMetaTag handles both attribute orders and decodes entities in URLs', () => {

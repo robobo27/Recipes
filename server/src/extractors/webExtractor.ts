@@ -96,6 +96,18 @@ export function decodeHtmlEntities(str: string): string {
     .replace(/&gt;/gi, '>')
     .replace(/&quot;/gi, '"')
     .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&mdash;/gi, '—')
+    .replace(/&ndash;/gi, '–')
+    .replace(/&hellip;/gi, '…')
+    .replace(/&lsquo;/gi, '‘')
+    .replace(/&rsquo;/gi, '’')
+    .replace(/&ldquo;/gi, '“')
+    .replace(/&rdquo;/gi, '”')
+    .replace(/&deg;/gi, '°')
+    .replace(/&frac12;/gi, '½')
+    .replace(/&frac14;/gi, '¼')
+    .replace(/&frac34;/gi, '¾')
+    .replace(/&times;/gi, '×')
     .replace(/&#(\d+);/g, (_, code) => {
       const cp = Number(code);
       return Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : _;

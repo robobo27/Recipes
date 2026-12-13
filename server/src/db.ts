@@ -29,6 +29,7 @@ try {
 }
 
 db.exec(`
+  PRAGMA busy_timeout = 5000;
   PRAGMA journal_mode = WAL;
   PRAGMA foreign_keys = ON;
 
@@ -77,7 +78,7 @@ const countRow = db.prepare('SELECT COUNT(*) as cnt FROM recipes').get() as { cn
 if (countRow.cnt === 0) {
   const starters = createStarterRecipes();
   const stmt = db.prepare(
-    'INSERT INTO recipes (id, title, data, created_at, updated_at) VALUES (?, ?, ?, ?, ?)'
+    'INSERT OR IGNORE INTO recipes (id, title, data, created_at, updated_at) VALUES (?, ?, ?, ?, ?)'
   );
   for (const r of starters) {
     stmt.run(r.id, r.title, JSON.stringify(r), r.createdAt, r.updatedAt);

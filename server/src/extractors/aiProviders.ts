@@ -492,6 +492,40 @@ export function accumulateOllamaNdjsonLine(state: OllamaChatState, rawLine: stri
   return producedToken;
 }
 
+export interface OllamaRetryProfile {
+  label: string;
+  numCtx: number;
+  numGpu: number;
+}
+
+export function isOllamaOutOfMemoryError(status: number, errorText: string): boolean {
+  if (status > 0 && status < 500) return false;
+  return /out of memory|cudaMalloc failed|unable to allocate (?:CUDA|GPU|Vulkan|Metal|ROCm)|failed to allocate .* buffer/i.test(
+    errorText
+  );
+}
+
+export function buildOllamaOomRetryPlan(numCtx: number): OllamaRetryProfile[] {
+  return [
+    {
+      label: 'reduced context + partial GPU offload (num_gpu=24)',
+      numCtx: Math.min(numCtx, 6144),
+      numGpu: 24,
+    },
+    {
+      label: 'CPU-only fallback (num_gpu=0)',
+      numCtx: Math.min(numCtx, 4096),
+      numGpu: 0,
+    },
+  ];
+}
+
+function parseOptionalNonNegInt(raw: string | undefined): number | undefined {
+  if (!raw || !raw.trim()) return undefined;
+  const n = Number(raw.trim());
+  return Number.isFinite(n) && n >= 0 ? Math.round(n) : undefined;
+}
+
 function parsePositiveMs(raw: string | undefined, fallback: number): number {
   const n = Number(raw);
   return Number.isFinite(n) && n >= 1000 ? Math.round(n) : fallback;
@@ -647,7 +681,7 @@ async function callOllama(
   const basePrompt = buildRecipePrompt(input.promptContext, Boolean(input.images?.length));
   const prompt = `${basePrompt}\n\n${OLLAMA_JSON_TEMPLATE}`;
   const numCtx = selectOllamaNumCtx(prompt.length, Boolean(input.images?.length));
-  const numPredict = Math.min(6144, Math.floor(numCtx * 0.5));
+  const configuredNumGpu = parseOptionalNonNegInt(process.env.OLLAMA_NUM_GPU);
 
   const userMsg: Record<string, unknown> = {
     role: 'user',
@@ -665,13 +699,23 @@ async function callOllama(
   const postChat = async (
     messages: Array<Record<string, unknown>>,
     includeThinkFalse: boolean,
+    opts: { numCtx: number; numGpu?: number },
     onFirstToken?: () => void
   ) => {
+    const numPredict = Math.min(6144, Math.floor(opts.numCtx * 0.5));
+    const options: Record<string, unknown> = {
+      temperature: 0.2,
+      num_ctx: opts.numCtx,
+      num_predict: numPredict,
+    };
+    if (opts.numGpu !== undefined) {
+      options.num_gpu = opts.numGpu;
+    }
     const bodyObj: Record<string, unknown> = {
       model,
       stream: true,
       format: 'json',
-      options: { temperature: 0.2, num_ctx: numCtx, num_predict: numPredict },
+      options,
       messages,
     };
     if (includeThinkFalse) {
@@ -689,20 +733,57 @@ async function callOllama(
     userMsg,
   ];
 
-  input.onLog?.('INFO', `Calling Ollama (${model}) at ${baseUrl} (num_ctx=${numCtx}, stream=true)`);
+  let activeOpts: { numCtx: number; numGpu?: number } = {
+    numCtx,
+    ...(configuredNumGpu !== undefined ? { numGpu: configuredNumGpu } : {}),
+  };
+
+  input.onLog?.(
+    'INFO',
+    `Calling Ollama (${model}) at ${baseUrl} (num_ctx=${activeOpts.numCtx}${activeOpts.numGpu !== undefined ? `, num_gpu=${activeOpts.numGpu}` : ''}, stream=true)`
+  );
   let res: Awaited<ReturnType<typeof postChat>>;
   let useThinkFalse = true;
+  let attemptStarted = Date.now();
   const logFirstToken = () => {
-    const sec = ((Date.now() - started) / 1000).toFixed(1);
+    const sec = ((Date.now() - attemptStarted) / 1000).toFixed(1);
     input.onLog?.('INFO', `Ollama started streaming response after ${sec}s`);
   };
 
-  try {
-    res = await postChat(initialMessages, true, logFirstToken);
-    if (res.status === 400 && /think/i.test(res.rawBody)) {
+  const runWithThinkFallback = async (opts: { numCtx: number; numGpu?: number }) => {
+    attemptStarted = Date.now();
+    let attemptRes = await postChat(initialMessages, useThinkFalse, opts, logFirstToken);
+    if (useThinkFalse && attemptRes.status === 400 && /think/i.test(attemptRes.rawBody)) {
       input.onLog?.('WARN', `Model ${model} rejected think=false, retrying without think option`);
       useThinkFalse = false;
-      res = await postChat(initialMessages, false, logFirstToken);
+      attemptStarted = Date.now();
+      attemptRes = await postChat(initialMessages, false, opts, logFirstToken);
+    }
+    return attemptRes;
+  };
+
+  try {
+    res = await runWithThinkFallback(activeOpts);
+
+    const errText = res.state.error || res.rawBody;
+    if ((!res.ok || res.state.error) && configuredNumGpu !== 0 && isOllamaOutOfMemoryError(res.status, errText)) {
+      for (const profile of buildOllamaOomRetryPlan(numCtx)) {
+        input.onLog?.(
+          'WARN',
+          `Ollama ran out of GPU VRAM; retrying with ${profile.label} (num_ctx=${profile.numCtx}, num_gpu=${profile.numGpu})`
+        );
+        const retryOpts = { numCtx: profile.numCtx, numGpu: profile.numGpu };
+        const retryRes = await runWithThinkFallback(retryOpts);
+        res = retryRes;
+        activeOpts = retryOpts;
+        const retryErrText = retryRes.state.error || retryRes.rawBody;
+        if (retryRes.ok && !retryRes.state.error) {
+          break;
+        }
+        if (!isOllamaOutOfMemoryError(retryRes.status, retryErrText)) {
+          break;
+        }
+      }
     }
   } catch (err) {
     throw new Error(formatDetailedError(err, `Ollama connection failed (${baseUrl})`));
@@ -746,7 +827,7 @@ async function callOllama(
         content: `The following JSON has a syntax error (${parseMsg}). Fix the syntax and return ONLY a single valid JSON object:\n\n${content.slice(0, 14000)}`,
       },
     ];
-    const repairRes = await postChat(repairMessages, useThinkFalse);
+    const repairRes = await postChat(repairMessages, useThinkFalse, activeOpts);
     if (!repairRes.ok) {
       throw parseErr;
     }

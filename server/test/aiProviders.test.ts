@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   accumulateOllamaNdjsonLine,
+  buildOllamaOomRetryPlan,
+  isOllamaOutOfMemoryError,
   selectOllamaNumCtx,
   type OllamaChatState,
 } from '../src/extractors/aiProviders.js';
@@ -56,4 +58,49 @@ test('accumulateOllamaNdjsonLine aggregates streamed chunks, thinking, token cou
 
   accumulateOllamaNdjsonLine(state, JSON.stringify({ error: 'model crashed' }));
   assert.equal(state.error, 'model crashed');
+});
+
+test('isOllamaOutOfMemoryError detects CUDA/VRAM allocation failures and ignores unrelated errors', () => {
+  assert.equal(
+    isOllamaOutOfMemoryError(
+      500,
+      'llama-server startup failed: cudaMalloc failed: out of memory\nerror loading model: unable to allocate CUDA0 buffer'
+    ),
+    true
+  );
+  assert.equal(
+    isOllamaOutOfMemoryError(500, 'ggml_backend_buft_alloc_buffer_n_default: failed to allocate CUDA0 buffer'),
+    true
+  );
+  assert.equal(isOllamaOutOfMemoryError(400, 'model does not support think=false'), false);
+  assert.equal(isOllamaOutOfMemoryError(404, 'model not found'), false);
+  assert.equal(isOllamaOutOfMemoryError(500, 'internal server timeout'), false);
+});
+
+test('buildOllamaOomRetryPlan produces partial-GPU then CPU-only profiles with clamped numCtx', () => {
+  assert.deepEqual(buildOllamaOomRetryPlan(12288), [
+    {
+      label: 'reduced context + partial GPU offload (num_gpu=24)',
+      numCtx: 6144,
+      numGpu: 24,
+    },
+    {
+      label: 'CPU-only fallback (num_gpu=0)',
+      numCtx: 4096,
+      numGpu: 0,
+    },
+  ]);
+
+  assert.deepEqual(buildOllamaOomRetryPlan(3072), [
+    {
+      label: 'reduced context + partial GPU offload (num_gpu=24)',
+      numCtx: 3072,
+      numGpu: 24,
+    },
+    {
+      label: 'CPU-only fallback (num_gpu=0)',
+      numCtx: 3072,
+      numGpu: 0,
+    },
+  ]);
 });

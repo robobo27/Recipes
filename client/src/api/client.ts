@@ -108,6 +108,7 @@ export const api = {
     rawText?: string;
     notes?: string;
     photos?: File[];
+    ocrBands?: File[];
   }): Promise<{ jobId: string; job: ImportJob }> {
     const fd = new FormData();
     fd.append('sourceType', payload.sourceType);
@@ -118,6 +119,11 @@ export const api = {
     if (payload.photos) {
       for (const f of payload.photos) {
         fd.append('photos', f);
+      }
+    }
+    if (payload.ocrBands) {
+      for (const f of payload.ocrBands) {
+        fd.append('ocrBands', f);
       }
     }
     const res = await fetch('/api/import/extract', { method: 'POST', body: fd });

@@ -36,7 +36,7 @@ import { extractFromYouTube, extractYouTubeVideoId } from '../extractors/youtube
 
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 15 * 1024 * 1024, files: 6 },
+  limits: { fileSize: 15 * 1024 * 1024, files: 24 },
 });
 
 export const importRouter = Router();
@@ -102,8 +102,16 @@ importRouter.get('/jobs/:id/log', (req, res) => {
   res.send(logText);
 });
 
-importRouter.post('/extract', upload.array('photos', 6), async (req, res) => {
-  const files = (req.files as Express.Multer.File[] | undefined) || [];
+importRouter.post(
+  '/extract',
+  upload.fields([
+    { name: 'photos', maxCount: 6 },
+    { name: 'ocrBands', maxCount: 18 },
+  ]),
+  async (req, res) => {
+  const fileFields = (req.files as Record<string, Express.Multer.File[]> | undefined) || {};
+  const files = fileFields.photos || [];
+  const rawOcrBands = fileFields.ocrBands || [];
   const rawSourceType = (String(req.body?.sourceType || 'text') as SourceType);
   const url = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
   const sourceType: SourceType =
@@ -128,6 +136,7 @@ importRouter.post('/extract', upload.array('photos', 6), async (req, res) => {
   }
 
   const validatedPhotos: Array<{ file: Express.Multer.File; ext: SafeImageExt }> = [];
+  const validatedOcrBands: Array<{ file: Express.Multer.File; ext: SafeImageExt }> = [];
   if (sourceType === 'photo') {
     for (const f of files) {
       const ext = detectSafeImageExtension(f.buffer);
@@ -138,6 +147,16 @@ importRouter.post('/extract', upload.array('photos', 6), async (req, res) => {
         return;
       }
       validatedPhotos.push({ file: f, ext });
+    }
+    for (const f of rawOcrBands) {
+      const ext = detectSafeImageExtension(f.buffer);
+      if (!ext) {
+        res.status(400).json({
+          error: 'Only valid JPEG, PNG, WebP, GIF, or AVIF image files are supported.',
+        });
+        return;
+      }
+      validatedOcrBands.push({ file: f, ext });
     }
   }
 
@@ -164,7 +183,11 @@ importRouter.post('/extract', upload.array('photos', 6), async (req, res) => {
     mimeType: EXT_TO_IMAGE_MIME[ext],
     base64: file.buffer.toString('base64'),
   }));
-  const firstPhoto = validatedPhotos[0];
+  const ocrBands: AIImageInput[] = validatedOcrBands.map(({ file, ext }) => ({
+    filename: path.basename(file.originalname || `band${ext}`),
+    mimeType: EXT_TO_IMAGE_MIME[ext],
+    base64: file.buffer.toString('base64'),
+  }));
 
   res.status(202).json({ jobId: job.id, job });
 
@@ -184,10 +207,17 @@ importRouter.post('/extract', upload.array('photos', 6), async (req, res) => {
           .map((f) => `${f.originalname || 'photo.jpg'} (${Math.round(f.buffer.length / 1024)}KB)`)
           .join(', ');
         appendImportJobLog(jobId, 'INFO', `Received ${files.length} uploaded photo(s): ${fileSummary}`);
-        if (firstPhoto) {
-          const fname = `recipe-${Date.now()}-${crypto.randomUUID().slice(0, 6)}${firstPhoto.ext}`;
-          await fs.writeFile(path.join(UPLOADS_DIR, fname), firstPhoto.file.buffer);
-          imageUrl = `/uploads/${fname}`;
+        if (validatedPhotos.length > 0) {
+          const savedNames: string[] = [];
+          const ts = Date.now();
+          for (let i = 0; i < validatedPhotos.length; i++) {
+            const p = validatedPhotos[i];
+            const fname = `recipe-${ts}-${i + 1}-${crypto.randomUUID().slice(0, 6)}${p.ext}`;
+            await fs.writeFile(path.join(UPLOADS_DIR, fname), p.file.buffer);
+            savedNames.push(fname);
+          }
+          imageUrl = `/uploads/${savedNames[0]}`;
+          appendImportJobLog(jobId, 'INFO', `Saved ${savedNames.length} photo(s) to disk: ${savedNames.join(', ')}`);
         }
         promptContext = `Extract the complete recipe from the ${files.length} attached photo(s).${notes ? `\nUser notes: ${notes}` : ''}`;
       } else if (sourceType === 'url') {
@@ -320,6 +350,7 @@ ${notes ? `\nUser notes: ${notes}` : ''}`;
         {
           promptContext,
           images,
+          ocrBands: ocrBands.length > 0 ? ocrBands : undefined,
           youtubeUrl,
           hasTranscript,
           onLog: (lvl, msg) => appendImportJobLog(jobId, lvl, msg),
@@ -342,6 +373,7 @@ ${notes ? `\nUser notes: ${notes}` : ''}`;
         sourceAuthor,
         imageUrl,
         aiUsage: usage,
+        onLog: (lvl, msg) => appendImportJobLog(jobId, lvl, msg),
       });
 
       if (recipe.ingredients.length === 0 && recipe.steps.length === 0) {

@@ -74,8 +74,8 @@ function detectUrlKind(rawUrl: string): DetectedUrlKind {
 
 async function optimizePhotoForUpload(
   file: File,
-  maxDim = 1600,
-  quality = 0.82
+  maxDim = 2400,
+  quality = 0.9
 ): Promise<File> {
   try {
     let width = 0;
@@ -108,7 +108,7 @@ async function optimizePhotoForUpload(
     try {
       if (!drawSource || width <= 0 || height <= 0) return file;
       const largest = Math.max(width, height);
-      if (largest <= maxDim && file.size <= 600 * 1024) {
+      if (largest <= maxDim && file.size <= 1.5 * 1024 * 1024) {
         return file;
       }
       const ratio = largest > maxDim ? maxDim / largest : 1;
@@ -137,6 +137,98 @@ async function optimizePhotoForUpload(
     }
   } catch {
     return file;
+  }
+}
+
+async function loadImageSource(file: File): Promise<{
+  source: CanvasImageSource;
+  width: number;
+  height: number;
+  cleanup: () => void;
+} | null> {
+  try {
+    const url = URL.createObjectURL(file);
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = reject;
+      el.src = url;
+    });
+    if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+      return {
+        source: img,
+        width: img.naturalWidth,
+        height: img.naturalHeight,
+        cleanup: () => URL.revokeObjectURL(url),
+      };
+    }
+    URL.revokeObjectURL(url);
+  } catch {
+    // Fallback to createImageBitmap
+  }
+  if (typeof createImageBitmap === 'function') {
+    const bitmap = await createImageBitmap(file);
+    if (bitmap.width > 0 && bitmap.height > 0) {
+      return {
+        source: bitmap,
+        width: bitmap.width,
+        height: bitmap.height,
+        cleanup: () => bitmap.close(),
+      };
+    }
+    bitmap.close();
+  }
+  return null;
+}
+
+async function slicePhotoIntoThreeBands(
+  file: File,
+  photoIndex: number,
+  maxBandWidth = 1400,
+  quality = 0.88
+): Promise<File[]> {
+  try {
+    const loaded = await loadImageSource(file);
+    if (!loaded) return [file];
+    try {
+      const { source, width, height } = loaded;
+      // Only slice portrait/tall pages; landscape/short photos stay single-image
+      if (height < 700 || height / width < 1.15) {
+        return [file];
+      }
+
+      const bandHeight = Math.round(height * 0.4);
+      const starts = [0, Math.round(height * 0.3), height - bandHeight];
+      const labels = ['top', 'mid', 'bot'];
+      const scale = width > maxBandWidth ? maxBandWidth / width : 1;
+      const targetW = Math.max(1, Math.round(width * scale));
+      const targetH = Math.max(1, Math.round(bandHeight * scale));
+
+      const bands: File[] = [];
+      for (let i = 0; i < 3; i++) {
+        const canvas = document.createElement('canvas');
+        canvas.width = targetW;
+        canvas.height = targetH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return [file];
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, targetW, targetH);
+        ctx.drawImage(source, 0, starts[i], width, bandHeight, 0, 0, targetW, targetH);
+
+        const blob = await new Promise<Blob | null>((resolve) =>
+          canvas.toBlob((b) => resolve(b), 'image/jpeg', quality)
+        );
+        if (!blob) return [file];
+        bands.push(
+          new File([blob], `page${photoIndex + 1}-${labels[i]}.jpg`, { type: 'image/jpeg' })
+        );
+      }
+      return bands;
+    } finally {
+      loaded.cleanup();
+    }
+  } catch {
+    return [file];
   }
 }
 
@@ -298,6 +390,14 @@ export function ImportModal({
         tab === 'photo'
           ? await Promise.all(photos.map((f) => optimizePhotoForUpload(f)))
           : undefined;
+      const ocrBands =
+        tab === 'photo' && provider === 'ollama' && preparedPhotos && preparedPhotos.length > 0
+          ? (
+              await Promise.all(
+                preparedPhotos.map((f, idx) => slicePhotoIntoThreeBands(f, idx))
+              )
+            ).flat()
+          : undefined;
       const res = await api.startImport({
         sourceType,
         provider,
@@ -305,6 +405,7 @@ export function ImportModal({
         rawText: tab === 'text' ? rawText : undefined,
         notes: notes.trim() || undefined,
         photos: preparedPhotos,
+        ocrBands: ocrBands && ocrBands.length > 0 ? ocrBands : undefined,
       });
       setJob(res.job);
     } catch (err) {

@@ -29,6 +29,7 @@ export interface AIImageInput {
 export interface AIExtractInput {
   promptContext: string;
   images?: AIImageInput[];
+  ocrBands?: AIImageInput[];
   youtubeUrl?: string;
   hasTranscript?: boolean;
   onLog?: (level: 'INFO' | 'WARN' | 'ERROR', msg: string) => void;
@@ -101,6 +102,7 @@ export interface RecipeBuildDefaults {
   sourceAuthor?: string | null;
   imageUrl?: string | null;
   aiUsage?: AIUsageSummary | null;
+  onLog?: (level: 'INFO' | 'WARN' | 'ERROR', msg: string) => void;
 }
 
 export const RECIPE_JSON_SCHEMA = {
@@ -671,6 +673,23 @@ async function postOllamaChatStream(
   });
 }
 
+export const OLLAMA_TRANSCRIPTION_PROMPT =
+  'Transcribe ALL visible recipe text in this image verbatim. Preserve exact fractions, measurements, temperatures, ingredient names, step wording, and notes. Do not invent missing quantities or summarize. Output plain text only.';
+
+export function buildOllamaBandTranscriptPrompt(
+  baseContext: string,
+  transcripts: Array<{ label: string; text: string }>
+): string {
+  const sections = transcripts
+    .map((t) => `--- ${t.label} ---\n${t.text.trim()}`)
+    .join('\n\n');
+  return `${baseContext}
+
+Verbatim OCR transcripts extracted from each overlapping photo section (adjacent bands overlap vertically by ~10% — merge and deduplicate repeated boundary lines into one clean recipe without duplicating ingredients or steps):
+
+${sections}`;
+}
+
 async function callOllama(
   input: AIExtractInput,
   settings: AISettings
@@ -678,18 +697,7 @@ async function callOllama(
   const started = Date.now();
   const baseUrl = normalizeOllamaBaseUrl(settings.ollamaBaseUrl);
   const model = (settings.ollamaModel || 'gemma4:12b').trim();
-  const basePrompt = buildRecipePrompt(input.promptContext, Boolean(input.images?.length));
-  const prompt = `${basePrompt}\n\n${OLLAMA_JSON_TEMPLATE}`;
-  const numCtx = selectOllamaNumCtx(prompt.length, Boolean(input.images?.length));
   const configuredNumGpu = parseOptionalNonNegInt(process.env.OLLAMA_NUM_GPU);
-
-  const userMsg: Record<string, unknown> = {
-    role: 'user',
-    content: prompt,
-  };
-  if (input.images && input.images.length > 0) {
-    userMsg.images = input.images.map((img) => img.base64);
-  }
 
   const ollamaHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
   if (settings.ollamaApiKey?.trim()) {
@@ -699,12 +707,12 @@ async function callOllama(
   const postChat = async (
     messages: Array<Record<string, unknown>>,
     includeThinkFalse: boolean,
-    opts: { numCtx: number; numGpu?: number },
+    opts: { numCtx: number; numGpu?: number; temperature?: number; format?: 'json'; numPredict?: number },
     onFirstToken?: () => void
   ) => {
-    const numPredict = Math.min(6144, Math.floor(opts.numCtx * 0.5));
+    const numPredict = opts.numPredict ?? Math.min(6144, Math.floor(opts.numCtx * 0.5));
     const options: Record<string, unknown> = {
-      temperature: 0.2,
+      temperature: opts.temperature ?? 0.2,
       num_ctx: opts.numCtx,
       num_predict: numPredict,
     };
@@ -714,15 +722,139 @@ async function callOllama(
     const bodyObj: Record<string, unknown> = {
       model,
       stream: true,
-      format: 'json',
       options,
       messages,
     };
+    if (opts.format === 'json') {
+      bodyObj.format = 'json';
+    }
     if (includeThinkFalse) {
       bodyObj.think = false;
     }
     return postOllamaChatStream(`${baseUrl}/api/chat`, ollamaHeaders, bodyObj, onFirstToken);
   };
+
+  let useThinkFalse = true;
+  let totalInputTokens = 0;
+  let totalOutputTokens = 0;
+  let hasTokenCounts = false;
+
+  const runWithFallback = async (
+    messages: Array<Record<string, unknown>>,
+    initialOpts: { numCtx: number; numGpu?: number; temperature?: number; format?: 'json'; numPredict?: number },
+    onFirstToken?: () => void
+  ) => {
+    let active = initialOpts;
+    const runThink = async (o: typeof initialOpts) => {
+      let attemptRes = await postChat(messages, useThinkFalse, o, onFirstToken);
+      if (useThinkFalse && attemptRes.status === 400 && /think/i.test(attemptRes.rawBody)) {
+        input.onLog?.('WARN', `Model ${model} rejected think=false, retrying without think option`);
+        useThinkFalse = false;
+        attemptRes = await postChat(messages, false, o, onFirstToken);
+      }
+      return attemptRes;
+    };
+
+    let res = await runThink(active);
+    const errText = res.state.error || res.rawBody;
+    if ((!res.ok || res.state.error) && configuredNumGpu !== 0 && isOllamaOutOfMemoryError(res.status, errText)) {
+      for (const profile of buildOllamaOomRetryPlan(initialOpts.numCtx)) {
+        input.onLog?.(
+          'WARN',
+          `Ollama ran out of GPU VRAM; retrying with ${profile.label} (num_ctx=${profile.numCtx}, num_gpu=${profile.numGpu})`
+        );
+        active = { ...initialOpts, numCtx: profile.numCtx, numGpu: profile.numGpu };
+        res = await runThink(active);
+        const retryErrText = res.state.error || res.rawBody;
+        if (res.ok && !res.state.error) break;
+        if (!isOllamaOutOfMemoryError(res.status, retryErrText)) break;
+      }
+    }
+    return { res, activeOpts: active };
+  };
+
+  // Two-stage OCR for Ollama photo imports: transcribe each 3-band tile (or photo) verbatim first,
+  // then run a single text-only JSON + diagram structuring call to avoid the ~256-token image cap.
+  const visionInputs =
+    input.ocrBands && input.ocrBands.length > 0
+      ? input.ocrBands
+      : input.images && input.images.length > 0
+        ? input.images
+        : [];
+
+  let effectivePromptContext = input.promptContext;
+  if (visionInputs.length > 0) {
+    const modeLabel = input.ocrBands?.length ? 'band(s)' : 'photo(s)';
+    input.onLog?.(
+      'INFO',
+      `Running Ollama verbatim transcription across ${visionInputs.length} ${modeLabel} (${model})`
+    );
+    const transcripts: Array<{ label: string; text: string }> = [];
+    for (let i = 0; i < visionInputs.length; i++) {
+      const img = visionInputs[i];
+      const label = img.filename || `image-${i + 1}`;
+      const bandStarted = Date.now();
+      const bandOpts = {
+        numCtx: 4096,
+        numPredict: 1800,
+        temperature: 0,
+        ...(configuredNumGpu !== undefined ? { numGpu: configuredNumGpu } : {}),
+      };
+      let bandRes: Awaited<ReturnType<typeof postChat>>;
+      try {
+        ({ res: bandRes } = await runWithFallback(
+          [
+            {
+              role: 'user',
+              content: OLLAMA_TRANSCRIPTION_PROMPT,
+              images: [img.base64],
+            },
+          ],
+          bandOpts
+        ));
+      } catch (err) {
+        throw new Error(formatDetailedError(err, `Ollama OCR failed on ${label} (${baseUrl})`));
+      }
+      if (!bandRes.ok) {
+        throw new Error(
+          `Ollama OCR error on ${label} (${bandRes.status}): ${bandRes.state.error || bandRes.rawBody.slice(0, 300) || 'Failed to reach Ollama'}`
+        );
+      }
+      if (bandRes.state.error) {
+        throw new Error(`Ollama OCR stream error on ${label}: ${bandRes.state.error}`);
+      }
+      const bandText = (
+        bandRes.state.content ||
+        bandRes.state.response ||
+        bandRes.state.thinking ||
+        ''
+      ).trim();
+      const bandSec = ((Date.now() - bandStarted) / 1000).toFixed(1);
+      if (typeof bandRes.state.prompt_eval_count === 'number') {
+        totalInputTokens += bandRes.state.prompt_eval_count;
+        hasTokenCounts = true;
+      }
+      if (typeof bandRes.state.eval_count === 'number') {
+        totalOutputTokens += bandRes.state.eval_count;
+        hasTokenCounts = true;
+      }
+      input.onLog?.(
+        'INFO',
+        `OCR ${label} (${i + 1}/${visionInputs.length}) completed in ${bandSec}s (promptTokens=${bandRes.state.prompt_eval_count ?? '?'}, evalTokens=${bandRes.state.eval_count ?? '?'}, chars=${bandText.length})`
+      );
+      if (bandText) {
+        transcripts.push({ label, text: bandText });
+      }
+    }
+    if (transcripts.length === 0) {
+      throw new Error('Ollama OCR transcription returned empty text for all uploaded photo(s).');
+    }
+    effectivePromptContext = buildOllamaBandTranscriptPrompt(input.promptContext, transcripts);
+  }
+
+  const basePrompt = buildRecipePrompt(effectivePromptContext, false);
+  const prompt = `${basePrompt}\n\n${OLLAMA_JSON_TEMPLATE}`;
+  const numCtx = selectOllamaNumCtx(prompt.length, false);
 
   const initialMessages = [
     {
@@ -730,61 +862,39 @@ async function callOllama(
       content:
         'You are a structured culinary parser. Always reply with a single valid JSON object matching the exact camelCase keys shown in the template.',
     },
-    userMsg,
+    {
+      role: 'user',
+      content: prompt,
+    },
   ];
 
-  let activeOpts: { numCtx: number; numGpu?: number } = {
+  const structOpts = {
     numCtx,
+    format: 'json' as const,
+    temperature: 0.2,
     ...(configuredNumGpu !== undefined ? { numGpu: configuredNumGpu } : {}),
   };
 
   input.onLog?.(
     'INFO',
-    `Calling Ollama (${model}) at ${baseUrl} (num_ctx=${activeOpts.numCtx}${activeOpts.numGpu !== undefined ? `, num_gpu=${activeOpts.numGpu}` : ''}, stream=true)`
+    `Calling Ollama (${model}) at ${baseUrl} (num_ctx=${structOpts.numCtx}${structOpts.numGpu !== undefined ? `, num_gpu=${structOpts.numGpu}` : ''}, stream=true, textOnly=${visionInputs.length > 0})`
   );
-  let res: Awaited<ReturnType<typeof postChat>>;
-  let useThinkFalse = true;
-  let attemptStarted = Date.now();
+  const attemptStarted = Date.now();
   const logFirstToken = () => {
     const sec = ((Date.now() - attemptStarted) / 1000).toFixed(1);
     input.onLog?.('INFO', `Ollama started streaming response after ${sec}s`);
   };
 
-  const runWithThinkFallback = async (opts: { numCtx: number; numGpu?: number }) => {
-    attemptStarted = Date.now();
-    let attemptRes = await postChat(initialMessages, useThinkFalse, opts, logFirstToken);
-    if (useThinkFalse && attemptRes.status === 400 && /think/i.test(attemptRes.rawBody)) {
-      input.onLog?.('WARN', `Model ${model} rejected think=false, retrying without think option`);
-      useThinkFalse = false;
-      attemptStarted = Date.now();
-      attemptRes = await postChat(initialMessages, false, opts, logFirstToken);
-    }
-    return attemptRes;
+  let res: Awaited<ReturnType<typeof postChat>>;
+  let activeOpts: {
+    numCtx: number;
+    numGpu?: number;
+    temperature?: number;
+    format?: 'json';
+    numPredict?: number;
   };
-
   try {
-    res = await runWithThinkFallback(activeOpts);
-
-    const errText = res.state.error || res.rawBody;
-    if ((!res.ok || res.state.error) && configuredNumGpu !== 0 && isOllamaOutOfMemoryError(res.status, errText)) {
-      for (const profile of buildOllamaOomRetryPlan(numCtx)) {
-        input.onLog?.(
-          'WARN',
-          `Ollama ran out of GPU VRAM; retrying with ${profile.label} (num_ctx=${profile.numCtx}, num_gpu=${profile.numGpu})`
-        );
-        const retryOpts = { numCtx: profile.numCtx, numGpu: profile.numGpu };
-        const retryRes = await runWithThinkFallback(retryOpts);
-        res = retryRes;
-        activeOpts = retryOpts;
-        const retryErrText = retryRes.state.error || retryRes.rawBody;
-        if (retryRes.ok && !retryRes.state.error) {
-          break;
-        }
-        if (!isOllamaOutOfMemoryError(retryRes.status, retryErrText)) {
-          break;
-        }
-      }
-    }
+    ({ res, activeOpts } = await runWithFallback(initialMessages, structOpts, logFirstToken));
   } catch (err) {
     throw new Error(formatDetailedError(err, `Ollama connection failed (${baseUrl})`));
   }
@@ -836,9 +946,16 @@ async function callOllama(
     data = extractJsonObjectFromText(repairedText);
   }
 
-  const inputTokens =
-    typeof res.state.prompt_eval_count === 'number' ? res.state.prompt_eval_count : null;
-  const outputTokens = typeof res.state.eval_count === 'number' ? res.state.eval_count : null;
+  if (typeof res.state.prompt_eval_count === 'number') {
+    totalInputTokens += res.state.prompt_eval_count;
+    hasTokenCounts = true;
+  }
+  if (typeof res.state.eval_count === 'number') {
+    totalOutputTokens += res.state.eval_count;
+    hasTokenCounts = true;
+  }
+  const inputTokens = hasTokenCounts ? totalInputTokens : null;
+  const outputTokens = hasTokenCounts ? totalOutputTokens : null;
   const totalTokens =
     inputTokens != null || outputTokens != null ? (inputTokens || 0) + (outputTokens || 0) : null;
 
@@ -855,7 +972,10 @@ async function callOllama(
       credits: 0,
       estimatedCostUsd: 0,
       durationMs: Date.now() - started,
-      note: 'Local Ollama (no cloud credits used)',
+      note:
+        visionInputs.length > 0
+          ? `Local Ollama (${visionInputs.length}-part OCR + text structuring)`
+          : 'Local Ollama (no cloud credits used)',
     },
   };
 }
@@ -868,6 +988,53 @@ export async function runRecipeAI(
   if (provider === 'gemini') return callGeminiCloud(input, settings);
   if (provider === 'ollama') return callOllama(input, settings);
   throw new Error(`Unsupported AI provider: ${provider}`);
+}
+
+export function findUncoveredDiagramRows(
+  diagram: RecipeDiagram,
+  ingredientCount: number
+): number[] {
+  if (ingredientCount <= 0) return [];
+  const covered = new Array<boolean>(ingredientCount).fill(false);
+  for (const op of diagram.operations) {
+    const start = Math.max(0, Math.floor(op.rowStart));
+    const end = Math.min(ingredientCount, start + Math.max(1, Math.floor(op.rowSpan)));
+    for (let r = start; r < end; r++) {
+      covered[r] = true;
+    }
+  }
+  const missing: number[] = [];
+  for (let r = 0; r < ingredientCount; r++) {
+    if (!covered[r]) missing.push(r);
+  }
+  return missing;
+}
+
+export function selectValidatedDiagram(
+  rawDiag: RecipeDiagram | null | undefined,
+  ingredients: Ingredient[],
+  steps: RecipeStep[]
+): { diagram: RecipeDiagram; usedFallback: boolean; uncoveredRows: number[] } {
+  const prepHeaders = Array.isArray(rawDiag?.prepHeaders) ? rawDiag.prepHeaders : [];
+  if (rawDiag && Array.isArray(rawDiag.operations) && rawDiag.operations.length > 0) {
+    const normalized = normalizeRecipeDiagram(rawDiag, ingredients.length);
+    if (normalized.operations.length > 0) {
+      const uncoveredRows = findUncoveredDiagramRows(normalized, ingredients.length);
+      if (uncoveredRows.length === 0) {
+        return { diagram: normalized, usedFallback: false, uncoveredRows: [] };
+      }
+      return {
+        diagram: synthesizeDiagramFromSteps(ingredients, steps, normalized.prepHeaders),
+        usedFallback: true,
+        uncoveredRows,
+      };
+    }
+  }
+  return {
+    diagram: synthesizeDiagramFromSteps(ingredients, steps, prepHeaders),
+    usedFallback: true,
+    uncoveredRows: [],
+  };
 }
 
 export function buildRecipeFromExtractedData(
@@ -959,14 +1126,15 @@ export function buildRecipeFromExtractedData(
     .filter((x): x is RecipeStep => x !== null);
 
   const rawDiag = raw.diagram as RecipeDiagram | undefined;
-  let diagram: RecipeDiagram;
-  if (rawDiag && Array.isArray(rawDiag.operations) && rawDiag.operations.length > 0) {
-    diagram = normalizeRecipeDiagram(rawDiag, ingredients.length);
-  } else {
-    diagram = synthesizeDiagramFromSteps(
-      ingredients,
-      steps,
-      Array.isArray(rawDiag?.prepHeaders) ? rawDiag.prepHeaders : []
+  const { diagram, usedFallback, uncoveredRows } = selectValidatedDiagram(
+    rawDiag,
+    ingredients,
+    steps
+  );
+  if (usedFallback && uncoveredRows.length > 0) {
+    defaults.onLog?.(
+      'WARN',
+      `AI diagram omitted ingredient row(s) [${uncoveredRows.join(', ')}]; replaced with synthesized diagram covering all ${ingredients.length} ingredients.`
     );
   }
 

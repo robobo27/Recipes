@@ -2,9 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   accumulateOllamaNdjsonLine,
+  buildOllamaBandTranscriptPrompt,
   buildOllamaOomRetryPlan,
+  findUncoveredDiagramRows,
   isOllamaOutOfMemoryError,
   selectOllamaNumCtx,
+  selectValidatedDiagram,
   type OllamaChatState,
 } from '../src/extractors/aiProviders.js';
 
@@ -103,4 +106,60 @@ test('buildOllamaOomRetryPlan produces partial-GPU then CPU-only profiles with c
       numGpu: 0,
     },
   ]);
+});
+
+test('findUncoveredDiagramRows and selectValidatedDiagram catch orphaned ingredient rows', () => {
+  const ingredients = [
+    { id: '1', name: 'beef chuck-eye roast' },
+    { id: '2', name: 'salt' },
+    { id: '3', name: 'pancetta' },
+    { id: '4', name: 'onions' },
+    { id: '5', name: 'parsley' },
+  ];
+  const steps = [
+    { id: 's1', number: 1, text: 'Render pancetta and sear seasoned beef with salt.' },
+    { id: 's2', number: 2, text: 'Add onions and finish with parsley.' },
+  ];
+
+  const badDiagram = {
+    prepHeaders: ['Preheat oven to 300°F'],
+    columnCount: 2,
+    operations: [
+      { id: 'o1', col: 0, rowStart: 0, rowSpan: 2, label: 'season' },
+      { id: 'o2', col: 1, rowStart: 3, rowSpan: 1, label: 'sauté' },
+    ],
+  };
+  assert.deepEqual(findUncoveredDiagramRows(badDiagram, ingredients.length), [2, 4]);
+
+  const fallbackResult = selectValidatedDiagram(badDiagram, ingredients, steps);
+  assert.equal(fallbackResult.usedFallback, true);
+  assert.deepEqual(fallbackResult.uncoveredRows, [2, 4]);
+  assert.deepEqual(findUncoveredDiagramRows(fallbackResult.diagram, ingredients.length), []);
+  assert.deepEqual(fallbackResult.diagram.prepHeaders, ['Preheat oven to 300°F']);
+
+  const validDiagram = {
+    prepHeaders: ['Preheat oven to 350°F'],
+    columnCount: 2,
+    operations: [
+      { id: 'o1', col: 0, rowStart: 0, rowSpan: 3, label: 'sear' },
+      { id: 'o2', col: 1, rowStart: 0, rowSpan: 5, label: 'braise' },
+    ],
+  };
+  const validResult = selectValidatedDiagram(validDiagram, ingredients, steps);
+  assert.equal(validResult.usedFallback, false);
+  assert.deepEqual(validResult.uncoveredRows, []);
+  assert.equal(validResult.diagram.operations.length, 2);
+});
+
+test('buildOllamaBandTranscriptPrompt formats labeled bands with deduplication instructions', () => {
+  const prompt = buildOllamaBandTranscriptPrompt('Extract recipe.', [
+    { label: 'page1-top.jpg', text: '1 cup flour\n2 eggs' },
+    { label: 'page1-mid.jpg', text: '2 eggs\nMix well' },
+  ]);
+  assert.match(prompt, /Extract recipe\./);
+  assert.match(prompt, /deduplicate/i);
+  assert.match(prompt, /--- page1-top\.jpg ---/);
+  assert.match(prompt, /--- page1-mid\.jpg ---/);
+  assert.match(prompt, /1 cup flour/);
+  assert.match(prompt, /Mix well/);
 });

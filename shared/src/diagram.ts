@@ -208,38 +208,114 @@ export function normalizeRecipeDiagram(
 }
 
 const VERB_PATTERNS: Array<{ pattern: RegExp; label: string }> = [
-  { pattern: /\b(preheat|oven)\b/i, label: 'bake' },
-  { pattern: /\bmelt\b/i, label: 'melt' },
+  { pattern: /\bbraise\b/i, label: 'braise' },
+  { pattern: /\bsear\b/i, label: 'sear' },
+  { pattern: /\bsaut[eé]\b/i, label: 'sauté' },
+  { pattern: /\breduce\b/i, label: 'reduce' },
+  { pattern: /\bstrain\b/i, label: 'strain' },
   { pattern: /\bwhisk\b/i, label: 'whisk' },
   { pattern: /\bfold\b/i, label: 'fold\nin' },
+  { pattern: /\bmelt\b/i, label: 'melt' },
   { pattern: /\bbeat\b/i, label: 'beat' },
   { pattern: /\bcream\b/i, label: 'cream' },
   { pattern: /\bsift\b/i, label: 'sift' },
-  { pattern: /\bsear\b/i, label: 'sear' },
-  { pattern: /\bsaut[eé]\b/i, label: 'sauté' },
   { pattern: /\bsimmer\b/i, label: 'simmer' },
   { pattern: /\bboil\b/i, label: 'boil' },
-  { pattern: /\broast\b/i, label: 'roast' },
   { pattern: /\bbake\b/i, label: 'bake' },
   { pattern: /\bbroil\b/i, label: 'broil' },
   { pattern: /\bgrill\b/i, label: 'grill' },
   { pattern: /\bchill\b/i, label: 'chill' },
   { pattern: /\btoast\b/i, label: 'toast' },
+  { pattern: /\bslice\b/i, label: 'slice' },
+  { pattern: /\bcarve\b/i, label: 'slice' },
+  { pattern: /\bseason\b/i, label: 'season' },
   { pattern: /\bstir\b/i, label: 'stir' },
+  { pattern: /\bbrown\b/i, label: 'brown' },
+  { pattern: /\brender\b/i, label: 'render' },
+  { pattern: /\bcook\b/i, label: 'cook' },
   { pattern: /\bcombine\b/i, label: 'combine' },
   { pattern: /\bmix\b/i, label: 'mix' },
+  { pattern: /\bserve\b/i, label: 'serve' },
 ];
 
-function extractShortVerb(text: string): string {
-  for (const { pattern, label } of VERB_PATTERNS) {
-    if (pattern.test(text)) return label;
+const IGNORED_ING_WORDS = new Set([
+  'fresh',
+  'large',
+  'medium',
+  'small',
+  'boneless',
+  'diced',
+  'chopped',
+  'minced',
+  'ground',
+  'whole',
+  'dried',
+  'table',
+  'black',
+  'white',
+  'purpose',
+  'unsalted',
+  'salted',
+  'extra',
+  'virgin',
+  'heavy',
+  'light',
+  'sweet',
+  'crushed',
+  'sliced',
+  'grated',
+  'shredded',
+  'melted',
+  'softened',
+]);
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function stripLeadingPreheatSentence(text: string): {
+  preheatHeader: string | null;
+  remainingText: string;
+} {
+  const m = text.match(/^\s*((?:preheat|heat)\s+oven[^.]*\.)\s*(.*)$/i);
+  if (m && m[2].trim()) {
+    return {
+      preheatHeader: m[1].trim().replace(/\.$/, ''),
+      remainingText: m[2].trim(),
+    };
   }
-  const words = text
+  return { preheatHeader: null, remainingText: text };
+}
+
+function extractShortVerb(text: string): string {
+  const cleaned = text
+    .replace(/\bdutch\s+oven\b/gi, 'pot')
+    .replace(/\b(?:preheat|heat)\s+oven[^.]*\./gi, ' ');
+  for (const { pattern, label } of VERB_PATTERNS) {
+    if (pattern.test(cleaned)) return label;
+  }
+  if (/\broast\b/i.test(cleaned) && !/\b(?:the|a|an|add|return|remove|from|divide|slice|transfer)\s+roast\b/i.test(cleaned)) {
+    return 'roast';
+  }
+  const words = cleaned
     .replace(/[^\w\s-]/g, ' ')
     .trim()
     .split(/\s+/)
     .filter(Boolean);
   return (words[0] || 'combine').toLowerCase();
+}
+
+function textMentionsIngredient(lowerText: string, ingName: string): boolean {
+  const words = ingName
+    .toLowerCase()
+    .replace(/[^a-z0-9\s-]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 4 && !IGNORED_ING_WORDS.has(w));
+  if (words.length === 0) return false;
+  return words.some((w) => {
+    const re = new RegExp(`\\b${escapeRegExp(w)}\\b`, 'i');
+    return re.test(lowerText);
+  });
 }
 
 /**
@@ -258,18 +334,25 @@ export function synthesizeDiagramFromSteps(
 
   const prepHeaders = [...existingPrepHeaders];
   const ops: DiagramOperation[] = [];
-  const activeSteps: RecipeStep[] = [];
+  const activeSteps: Array<RecipeStep & { actionText: string; hadLeadingPreheat: boolean }> = [];
 
   for (const step of steps) {
     const t = step.text.trim();
     if (!t) continue;
     if (/^\s*(preheat|butter and flour|grease|line)\b/i.test(t) && t.length <= 90) {
-      if (!prepHeaders.includes(t.replace(/\.$/, ''))) {
-        prepHeaders.push(t.replace(/\.$/, ''));
-      }
+      const hdr = t.replace(/\.$/, '');
+      if (!prepHeaders.includes(hdr)) prepHeaders.push(hdr);
       continue;
     }
-    activeSteps.push(step);
+    const { preheatHeader, remainingText } = stripLeadingPreheatSentence(t);
+    if (preheatHeader && !prepHeaders.includes(preheatHeader)) {
+      prepHeaders.push(preheatHeader);
+    }
+    activeSteps.push({
+      ...step,
+      actionText: remainingText,
+      hadLeadingPreheat: Boolean(preheatHeader),
+    });
   }
 
   if (activeSteps.length === 0) {
@@ -289,21 +372,18 @@ export function synthesizeDiagramFromSteps(
     };
   }
 
-  // Match ingredients mentioned in each step to grow a clean left-to-right cascade
+  // Match ingredients using whole-word boundaries and keep independent early prep
+  // steps as tight contiguous spans before merging into the main cascade.
   let coveredMaxRow = -1;
   let col = 0;
 
   for (let i = 0; i < activeSteps.length; i++) {
     const step = activeSteps[i];
-    const lowerText = step.text.toLowerCase();
+    const lowerText = step.actionText.toLowerCase();
     const matchedRows: number[] = [];
 
     for (let r = 0; r < n; r++) {
-      const ingWords = ingredients[r].name
-        .toLowerCase()
-        .split(/\s+/)
-        .filter((w) => w.length >= 4);
-      if (ingWords.some((w) => lowerText.includes(w))) {
+      if (textMentionsIngredient(lowerText, ingredients[r].name)) {
         matchedRows.push(r);
       }
     }
@@ -313,19 +393,37 @@ export function synthesizeDiagramFromSteps(
     let rowSpan = n;
 
     if (!isLast) {
-      const highestMatched =
-        matchedRows.length > 0
-          ? Math.max(...matchedRows)
-          : Math.min(n - 1, Math.max(0, Math.round(((i + 1) / activeSteps.length) * n) - 1));
-      const nextMax = Math.max(coveredMaxRow, highestMatched);
-      rowStart = 0;
-      rowSpan = Math.max(1, Math.min(n, nextMax + 1));
-      coveredMaxRow = rowSpan - 1;
+      if (matchedRows.length > 0) {
+        const minMatched = Math.min(...matchedRows);
+        const maxMatched = Math.max(...matchedRows);
+        // If this step only touches ingredients below the previous cascade (e.g.
+        // rendering pancetta or sautéing aromatics), keep its box tight around them.
+        const isFreshGroup = minMatched > coveredMaxRow && maxMatched - minMatched < n - 1;
+        // Also if it's clearly a continuation of fresh prep rows (e.g. adding flour/garlic to veg)
+        const mentionsFirstRow = matchedRows.includes(0);
+        if (isFreshGroup || (!mentionsFirstRow && minMatched > 0 && coveredMaxRow >= 0 && !/\b(braise|return|combine all|fold)\b/i.test(step.actionText))) {
+          rowStart = minMatched;
+          rowSpan = maxMatched - minMatched + 1;
+        } else {
+          rowStart = 0;
+          rowSpan = Math.max(1, Math.min(n, Math.max(coveredMaxRow, maxMatched) + 1));
+        }
+        coveredMaxRow = Math.max(coveredMaxRow, maxMatched);
+      } else {
+        const fallbackMax = Math.max(
+          coveredMaxRow,
+          Math.min(n - 1, Math.max(0, Math.round(((i + 1) / activeSteps.length) * n) - 1))
+        );
+        rowStart = 0;
+        rowSpan = Math.max(1, Math.min(n, fallbackMax + 1));
+        coveredMaxRow = rowSpan - 1;
+      }
     }
 
-    const verb = extractShortVerb(step.text);
+    const verb = extractShortVerb(step.actionText);
     const lines = [verb];
-    if (step.temperature) lines.push(step.temperature);
+    const displayTemp = step.hadLeadingPreheat && verb === 'season' ? null : step.temperature ?? null;
+    if (displayTemp) lines.push(displayTemp);
     if (step.durationMinutes) lines.push(`${step.durationMinutes} min`);
 
     ops.push({
@@ -334,7 +432,7 @@ export function synthesizeDiagramFromSteps(
       rowStart,
       rowSpan,
       label: lines.join('\n'),
-      temperature: step.temperature ?? null,
+      temperature: displayTemp,
       duration: step.durationMinutes ? `${step.durationMinutes} min` : null,
       stepNumber: step.number,
     });
